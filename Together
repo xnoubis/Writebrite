@@ -1,0 +1,254 @@
+# Building a collaborative document editor inside Claude artifacts
+
+**Quill.js loaded from cdnjs is your best rich text editor option, but a custom `contentEditable` implementation may actually be more reliable and accessible within Claude's sandboxed artifact environment.** The artifact system imposes hard constraints — only `cdnjs.cloudflare.com` for external libraries, no `localStorage`, and a single-file React component architecture [Claude](https://claude.ai/public/artifacts/ce4c2aae-ca69-467d-96e3-ab7195ffb930) — that eliminate most modern editors (Lexical, Slate, Tiptap, ProseMirror) from consideration. Export to PDF is well-supported via pdfmake [Technical Manuals](https://manuals.muthu.co/posts/javascript-libraries-and-functions/pdfmake.html) or html2pdf.js on cdnjs, but DOCX generation requires workarounds since the `docx` library isn't available on the whitelisted CDN. Below is a complete architectural blueprint covering every component needed.
+
+---
+
+## The artifact sandbox defines what's possible
+
+Claude artifacts run as React components inside a **sandboxed iframe** [Claude](https://claude.ai/public/artifacts/ce4c2aae-ca69-467d-96e3-ab7195ffb930) [Simon Willison](https://simonwillison.net/tags/claude-artifacts/) on `claudeusercontent.com` [reidbarber](https://www.reidbarber.com/blog/reverse-engineering-claude-artifacts) with strict Content Security Policy enforcement. [Simon Willison](https://simonwillison.net/tags/claude-artifacts/) Understanding these constraints is essential before choosing any library or pattern.
+
+**Available built-in libraries** include React 18, lucide-react, recharts, lodash, d3, Plotly, Three.js, Papaparse, SheetJS, mammoth, shadcn/ui (all 40+ components), Chart.js, Tone.js, MathJS, and TensorFlow. The system prompt explicitly states: *"No other libraries are installed or able to be imported."* [pastebin](https://pastebin.com/qfcjMWZS) External scripts can only load from `https://cdnjs.cloudflare.com` — unpkg, jsdelivr, and esm.sh are all blocked by CSP. [Bionicteaching](https://bionicteaching.com/claudes-vibe-coding-misdirection/) [Claude](https://claude.ai/public/artifacts/ce4c2aae-ca69-467d-96e3-ab7195ffb930)
+
+**Storage is ephemeral during development.** `localStorage`, `sessionStorage`, and `indexedDB` are completely blocked [Claude](https://claude.ai/public/artifacts/ce4c2aae-ca69-467d-96e3-ab7195ffb930) and will crash the artifact. [Claude +2](https://claude.ai/public/artifacts/ce4c2aae-ca69-467d-96e3-ab7195ffb930) All state must live in React's `useState` or `useReducer`. [Pastebin](https://pastebin.com/qfcjMWZS) For published artifacts (Pro/Max/Team/Enterprise plans), `window.storage` provides up to **20 MB** of persistent key-value storage with personal and shared modes [Claude](https://support.claude.com/en/articles/9487310-what-are-artifacts-and-how-do-i-use-them) — but this only works after publishing, not during development. [Claude](https://support.claude.com/en/articles/9487310-what-are-artifacts-and-how-do-i-use-them)
+
+**Styling is limited to Tailwind core utility classes.** No JIT compiler exists in the sandbox, so arbitrary values like `h-[600px]` or `text-[#ff0000]` will silently fail. Only pre-defined Tailwind classes work. [pastebin](https://pastebin.com/qfcjMWZS) All shadcn/ui components function correctly since they use standard Tailwind internally.
+
+Two powerful custom APIs exist: `window.fs.readFile(filepath)` reads user-uploaded files [Claude](https://claude.ai/public/artifacts/6e8ffdf3-3faa-4b43-ba76-4c789568e368) (returns `Uint8Array`), and `window.claude.complete(prompt)` sends completion requests to Claude Sonnet directly from the artifact [Simon Willison](https://simonwillison.net/tags/claude-artifacts/) — enabling AI-powered editing features where the artifact itself can call Claude for suggestions.
+
+---
+
+## Quill.js wins by elimination, but contentEditable is the pragmatic choice
+
+Of the six major rich text editors evaluated, **only Quill.js and Draft.js exist on cdnjs.cloudflare.com**. Every other option fails the CDN constraint:
+
+| Editor | On cdnjs? | UMD build? | React-ready? | Maintained? | Verdict |
+|--------|-----------|------------|--------------|-------------|---------|
+| **Quill.js** | ✅ v1.3.x, 2.0-dev | ✅ | Via useRef | ✅ | **Best CDN option** |
+| **Draft.js** | ✅ v0.11.7 | ✅ | Native React | ❌ Archived | Not recommended |
+| **Lexical** | ❌ | ❌ (ESM only) | ✅ First-class | ✅ | Blocked by CSP |
+| **Slate.js** | ❌ | ✅ | ✅ React-first | ✅ | Blocked by CSP |
+| **Tiptap** | ❌ (v1 Vue only) | ❌ | ✅ | ✅ | Blocked by CSP |
+| **ProseMirror** | ❌ (only v0.11) | ❌ | Requires wrapper | ✅ | Blocked by CSP |
+
+**Loading Quill in a React artifact** requires dynamic script injection in a `useEffect`:
+
+```jsx
+useEffect(() => {
+  const link = document.createElement('link');
+  link.rel = 'stylesheet';
+  link.href = 'https://cdnjs.cloudflare.com/ajax/libs/quill/2.0.0-dev.2/quill.snow.css';
+  document.head.appendChild(link);
+
+  const script = document.createElement('script');
+  script.src = 'https://cdnjs.cloudflare.com/ajax/libs/quill/2.0.0-dev.2/quill.min.js';
+  script.onload = () => {
+    const quill = new window.Quill(editorRef.current, {
+      theme: 'snow',
+      modules: { toolbar: [['bold','italic','underline'],
+        [{ header: [1,2,3,false] }], ['link','blockquote','code-block'],
+        [{ list: 'ordered' }, { list: 'bullet' }]] }
+    });
+    quill.on('text-change', () => setContent(quill.root.innerHTML));
+  };
+  document.head.appendChild(script);
+}, []);
+```
+
+Quill provides excellent programmatic insertion via its Delta API [Quill](https://quilljs.com/docs/installation) (`quill.insertText()`, `quill.clipboard.dangerouslyPasteHTML()`), built-in keyboard shortcuts, and zero dependencies. Its limitation: the cdnjs version is **2.0.0-dev.2** (a dev build), not the latest stable release.
+
+**The custom contentEditable alternative** is worth serious consideration. It requires zero CDN loading, gives complete control over behavior, and works natively with voice dictation. The pattern uses an uncontrolled `contentEditable` div with `document.execCommand()` for formatting:
+
+```jsx
+const EditorBlock = ({ onUpdate }) => {
+  const ref = useRef(null);
+  const format = (cmd, val) => document.execCommand(cmd, false, val);
+  return (
+    <div ref={ref} contentEditable suppressContentEditableWarning
+      role="textbox" aria-multiline="true"
+      onInput={(e) => onUpdate(e.target.innerHTML)}
+      className="min-h-32 p-4 border rounded focus:outline-none focus:ring-2" />
+  );
+};
+```
+
+While `execCommand` is technically deprecated, [MDN Web Docs](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Interact_with_the_clipboard) it remains functional in all browsers and is the only simple cross-browser way to apply inline formatting without a library. [codestudy](https://www.codestudy.net/blog/execcommand-is-now-obsolete-what-s-the-alternative/) The key rule: **never sync innerHTML back to React state on every keystroke** — this causes cursor position loss. Treat contentEditable as uncontrolled and only read its HTML when needed (on blur, on export, or on explicit save).
+
+---
+
+## Track changes through inline diffing, not editor plugins
+
+No CDN-available editor supports native track changes. The solution is a **diff-based suggestion layer** built on top of whichever editor you choose. Both **jsdiff** (`cdnjs.cloudflare.com/ajax/libs/jsdiff/8.0.2/diff.min.js`) and **diff-match-patch** (`cdnjs.cloudflare.com/ajax/libs/diff_match_patch/20121119/diff_match_patch.js`) are available on cdnjs.
+
+The architecture works as follows: when the AI (via `window.claude.complete()`) generates an improved version of text, compute a word-level diff between the original and suggested text, then render insertions in green underline and deletions in red strikethrough. Each suggestion carries accept/reject controls.
+
+**The data model** uses `useReducer` with an undoable state wrapper:
+
+```typescript
+interface DocumentState {
+  sections: Section[];
+  stagingArea: StagedBlock[];
+  pendingSuggestions: Suggestion[];
+}
+
+interface Section {
+  id: string;
+  title: string;
+  collapsed: boolean;
+  blocks: Block[];  // Each block has id, type, content, suggestions[]
+}
+
+interface Suggestion {
+  id: string;
+  type: 'insertion' | 'deletion' | 'replacement';
+  author: 'user' | 'ai';
+  sectionId: string;
+  blockId: string;
+  originalText: string;
+  suggestedText: string;
+  status: 'pending' | 'accepted' | 'rejected';
+  comment?: string;
+}
+```
+
+**Rendering inline diffs** with jsdiff produces the Google Docs-style visual:
+
+```jsx
+const InlineDiff = ({ original, suggested }) => {
+  const changes = Diff.diffWords(original, suggested);
+  return <span>{changes.map((c, i) => {
+    if (c.added) return <ins key={i} className="text-green-700 bg-green-100 underline">{c.value}</ins>;
+    if (c.removed) return <del key={i} className="text-red-700 bg-red-100 line-through">{c.value}</del>;
+    return <span key={i}>{c.value}</span>;
+  })}</span>;
+};
+```
+
+Accept/reject controls should use **inline hover tooltips** for mouse users and a **sidebar suggestion panel** as the primary accessible interface. Each suggestion card shows the change context, the AI's reasoning (if provided), and large accept/reject buttons (minimum **48×48px**).
+
+The **undo/redo system** wraps the reducer in a history stack pattern with `past`, `present`, and `future` arrays. Cap history at ~50 entries and debounce text input (300–500ms) before pushing to history to prevent memory bloat.
+
+---
+
+## Export pipeline: PDF and Markdown work well, DOCX needs creative solutions
+
+Three export-capable libraries are confirmed on cdnjs. File downloads from the sandbox may be restricted [Bionicteaching](https://bionicteaching.com/claudes-vibe-coding-misdirection/) — always implement a **fallback chain**: Blob download → data URI → display for manual copy. [Claude](https://claude.ai/public/artifacts/ce4c2aae-ca69-467d-96e3-ab7195ffb930)
+
+**PDF generation** has two excellent options. **pdfmake** (`cdnjs.cloudflare.com/ajax/libs/pdfmake/0.2.12/pdfmake.min.js` plus the required `vfs_fonts.js`) offers a declarative API ideal for structured documents [Technical Manuals](https://manuals.muthu.co/posts/javascript-libraries-and-functions/pdfmake.html) — you define headings, paragraphs, lists, and tables as a JSON tree and call `pdfMake.createPdf(definition).download()`. **html2pdf.js** (`cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js`) takes any DOM element and renders it to PDF via html2canvas, preserving visual appearance exactly. Use pdfmake for clean structured output, html2pdf.js for WYSIWYG fidelity.
+
+**Markdown export** uses **turndown.js** (`cdnjs.cloudflare.com/ajax/libs/turndown/7.0.0/turndown.js`), which converts HTML to well-formatted Markdown [jsDelivr](https://www.jsdelivr.com/package/npm/turndown) [cdnjs](https://cdnjs.com/libraries/turndown/7.0.0) with proper ATX headings, bold/italic, lists, and code blocks. It can accept a DOM node directly: `turndownService.turndown(document.getElementById('content'))`. [Attacomsian](https://attacomsian.com/blog/convert-html-to-markdown)
+
+**DOCX generation is the gap.** The `docx` library by dolanmiu (the standard client-side DOCX generator) is **not on cdnjs**. Three workarounds exist:
+
+- **JSZip manual approach**: JSZip *is* on cdnjs (`jszip/3.10.1/jszip.min.js`). A `.docx` file is just a ZIP of XML files. You can programmatically construct `word/document.xml` with Office Open XML markup and package it with JSZip. This works for basic formatting (bold, italic, headings, paragraphs) but is complex for advanced features.
+- **Styled HTML file**: Generate an HTML file with Word-compatible CSS and save it as `.doc` (not `.docx`). Word opens HTML files natively. This is the simplest approach with limited formatting fidelity.
+- **Copy to clipboard as rich text**: Use the Clipboard API to copy formatted HTML, which users can then paste into Word/Docs. This is often the most practical "export" for collaboration workflows.
+
+**Clipboard operations** in the sandbox require fallback handling:
+
+```jsx
+const copyToClipboard = async (html, plainText) => {
+  try {
+    // Must include BOTH text/plain AND text/html — Chrome silently fails with just HTML
+    await navigator.clipboard.write([new ClipboardItem({
+      'text/plain': new Blob([plainText], { type: 'text/plain' }),
+      'text/html': new Blob([html], { type: 'text/html' })
+    })]);
+  } catch {
+    // Fallback: execCommand approach (more reliable in sandboxed iframes)
+    const div = document.createElement('div');
+    div.innerHTML = html;
+    document.body.appendChild(div);
+    const range = document.createRange();
+    range.selectNode(div);
+    window.getSelection().removeAllRanges();
+    window.getSelection().addRange(range);
+    document.execCommand('copy');
+    document.body.removeChild(div);
+  }
+};
+```
+
+---
+
+## Voice-first accessibility demands specific architectural decisions
+
+The editor must work for someone with a hand injury who relies on voice dictation and cannot perform complex mouse operations. This drives several non-negotiable design choices.
+
+**OS-level dictation is the primary input method**, not the Web Speech API. iOS Dictation, macOS Dictation, Windows Voice Access, and Android voice input all work by injecting text into the focused `contentEditable` element — no code required. The Web Speech API does **not work reliably in cross-origin iframes** (confirmed in Chrome and Edge), making it unsuitable for Claude's sandboxed artifacts. Design around OS dictation and treat it as the default input path.
+
+**ContentEditable must be uncontrolled.** Controlled React patterns (where state drives the DOM) cause cursor position loss and text duplication during dictation, particularly on iOS. Let the editor manage its own DOM state and read HTML only when needed. This is why frameworks like Lexical and ProseMirror use their own internal document model beneath contentEditable rather than syncing with React state. [LogRocket](https://blog.logrocket.com/build-rich-text-editor-lexical-react/)
+
+**The toolbar must be fixed, not floating.** Floating toolbars (like Medium's) that appear on text selection are inaccessible to keyboard users, voice dictation users, and screen readers. A fixed toolbar at the top of the editor provides:
+
+- Keyboard access via **Alt+F10** to jump to toolbar, **Escape** to return to editor
+- **Arrow keys** navigate between toolbar buttons (standard `role="toolbar"` pattern)
+- All buttons at minimum **48×48px** with **8px spacing** — exceeding WCAG AAA's 44×44px requirement
+- `aria-pressed="true/false"` on toggle buttons (Bold, Italic) to communicate state to screen readers [ckeditor](https://ckeditor.com/blog/accessible-rich-text-editor-eu-accessibility-act/)
+
+**Section reordering uses buttons, not drag-and-drop.** WCAG 2.2 SC 2.5.7 requires single-pointer alternatives for all dragging operations. Each section header gets visible "Move Up" and "Move Down" buttons (48×48px) plus keyboard shortcuts. The collapsible section pattern uses `aria-expanded="true/false"` on toggle controls, and focus management ensures focus stays on the section header after collapsing.
+
+**The "dump zone" staging area** is critical for voice-dictation workflows. Users dictate or paste raw content into a large, easy-to-target textarea. The system parses pasted content with heuristics (detecting headings, lists, paragraphs by patterns like `# ` prefixes, `-` bullets, or short capitalized lines). Parsed blocks display with detected types and can be assigned to document sections via large "Move to Section" buttons — never requiring drag precision.
+
+**ARIA structure** for the complete editor:
+
+```html
+<h2 id="editor-label">Document Editor</h2>
+<div role="toolbar" aria-label="Formatting tools">
+  <button aria-pressed="false" aria-label="Bold">B</button>
+  <!-- ... -->
+</div>
+<div role="textbox" aria-multiline="true" aria-labelledby="editor-label"
+     contenteditable="true">
+  <!-- content -->
+</div>
+<div aria-live="polite" class="sr-only">
+  <!-- Status announcements: "Bold applied", "Section moved to position 3" -->
+</div>
+```
+
+Use `aria-labelledby` pointing to visible text rather than `aria-label` on contentEditable — screen reader support for the latter is still weak according to W3C WAI documentation.
+
+---
+
+## Recommended component architecture
+
+The complete editor assembles into a single-file React component with this hierarchy:
+
+```
+<DocumentEditor>                    // useReducer for all state
+  <Toolbar />                       // Fixed, 48px buttons, role="toolbar"
+  <StagingArea />                   // "Dump zone" for paste/dictation input
+  <DocumentView>
+    {sections.map(s =>
+      <CollapsibleSection>          // aria-expanded, move up/down buttons
+        {s.blocks.map(b =>
+          <BlockEditor>             // contentEditable or Quill instance
+            <InlineSuggestions />    // Diffs rendered as <ins>/<del>
+          </BlockEditor>
+        )}
+      </CollapsibleSection>
+    )}
+  </DocumentView>
+  <SuggestionsSidebar />            // Accept/reject cards, 48px buttons
+  <ExportPanel />                   // PDF (pdfmake), MD (turndown), clipboard
+</DocumentEditor>
+```
+
+**CDN libraries to load dynamically** (all confirmed on cdnjs.cloudflare.com):
+
+| Library | CDN Path | Purpose |
+|---------|----------|---------|
+| Quill.js | `quill/2.0.0-dev.2/quill.min.js` | Rich text editing (optional) |
+| jsdiff | `jsdiff/8.0.2/diff.min.js` | Track changes / inline diffing |
+| pdfmake | `pdfmake/0.2.12/pdfmake.min.js` + `vfs_fonts.js` | PDF export |
+| html2pdf.js | `html2pdf.js/0.10.1/html2pdf.bundle.min.js` | DOM-to-PDF export |
+| turndown | `turndown/7.0.0/turndown.js` | HTML-to-Markdown export |
+| JSZip | `jszip/3.10.1/jszip.min.js` | DOCX generation (manual XML) |
+| FileSaver.js | `FileSaver.js/2.0.5/FileSaver.min.js` | File download helper |
+
+**Built-in libraries to leverage**: shadcn/ui's [Claudeskills](https://claudeskills.info/skill/artifacts-builder/) Card, Button, Tabs, Dialog, Accordion, Input, Textarea, Badge, Tooltip, Select, and Separator components provide the structural UI. Lucide-react provides icons (Bold, Italic, Heading, List, Download, Clipboard, ChevronDown, ChevronUp, Check, X, Mic). Lodash provides `debounce` for input handling and `cloneDeep` for immutable state operations.
+
+## Conclusion
+
+The most reliable architecture for this artifact combines **custom contentEditable blocks** (not Quill) with **jsdiff for track changes**, **pdfmake and turndown for export**, and **shadcn/ui for the structural interface**. While Quill.js is the only full editor on the whitelisted CDN, a custom contentEditable approach avoids CDN loading uncertainty, gives full control over accessibility and voice dictation behavior, and integrates more cleanly with React state management. The `window.claude.complete()` API enables the artifact itself to request AI suggestions, [Simon Willison](https://simonwillison.net/tags/claude-artifacts/) compute diffs against the original text, and present them inline for accept/reject — creating genuine human-AI collaborative editing within a single React component. The critical accessibility insight: **design for OS-level dictation as the primary input method**, not the Web Speech API, since the sandbox blocks the latter. Every interactive element needs 48×48px minimum targets, keyboard alternatives for all mouse operations, and ARIA roles that let screen readers navigate the document structure.
